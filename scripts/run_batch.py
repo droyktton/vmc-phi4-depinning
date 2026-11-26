@@ -74,6 +74,8 @@ def solve_adaptive(binary, args, seed, outdir, max_headroom):
             box_args += ["--y0", str(args.y0)]
         if args.tilt:
             box_args += ["--tilt", str(args.tilt)]
+        if args.voronoi:
+            box_args += ["--voronoi", str(args.voronoi)]
         hd, warnings, ly = run_one(binary, args.L, args.h_low, args.h_high, args.tol, seed, cwd=tmp,
                                    with_magjumps=args.with_magjumps, dump_field=args.dump_field, box_args=box_args)
         if not warnings or 2 * headroom > max_headroom:
@@ -109,6 +111,8 @@ def main():
                         "the same sample, and since the path (escape row) is kept, the same finite-size regime. "
                         "Each attempt runs in outdir/tmp_seed<N>/; headroom.csv records the headroom used.")
     p.add_argument("--max-headroom", type=int, default=None, help="cap for --adapt-headroom (default: 16 x --headroom)")
+    p.add_argument("--voronoi", type=float, default=None,
+                   help="Voronoi disorder: cells of Poisson nodes of mean spacing lambda (see ./phi4vmc --help)")
     p.add_argument("--outdir", required=True)
     p.add_argument("--with-magjumps", action="store_true",
                     help="also run the magnetization-jump scan near h_d for each sample (see ./phi4vmc --help)")
@@ -130,6 +134,8 @@ def main():
             box_args += ["--y0", str(args.y0)]
         if args.tilt:
             box_args += ["--tilt", str(args.tilt)]
+    if args.voronoi:
+        box_args += ["--voronoi", str(args.voronoi)]
 
     binary = Path(args.binary).resolve()
     if not binary.exists():

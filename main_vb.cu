@@ -50,7 +50,7 @@
 int main(int argc, char **argv)
 {
 	if(argc<7){
-		std::cout << "usage: " << argv[0] << " L H0 h_u dA nsteps seed [--R0 r] [--F0 f] [--Re re] [--dump-every k]" << std::endl;
+		std::cout << "usage: " << argv[0] << " L H0 h_u dA nsteps seed [--R0 r] [--F0 f] [--Re re] [--dump-every k] [--voronoi l]" << std::endl;
 		std::cout << "  L          box size, L x L (multiple of 32)" << std::endl;
 		std::cout << "  H0         radial field gradient (spring 2*H0, mass length sqrt(0.47/H0))" << std::endl;
 		std::cout << "  h_u        uniform field (about the expected h_d)" << std::endl;
@@ -60,6 +60,7 @@ int main(int argc, char **argv)
 		std::cout << "  --R0 r     initial radius (default 50)" << std::endl;
 		std::cout << "  --F0 f     initial drive (default h_u): R_W = R0 + (f-h_u)/H0" << std::endl;
 		std::cout << "  --Re re    escape radius: stop once phi>0 beyond it (default L/2 - 64)" << std::endl;
+		std::cout << "  --voronoi l    disorder constant over Voronoi cells of Poisson nodes, mean spacing l" << std::endl;
 		std::cout << "  --dump-every k save the field every k steps" << std::endl;
 		return 1;
 	}
@@ -70,12 +71,14 @@ int main(int argc, char **argv)
 	unsigned long seed=strtoul(argv[6],NULL,10);
 	float R_init=50, F0=h_u, Re=L/2-64;
 	int dump_every=0;
+	double voronoi=0;
 	for(int i=7;i<argc;i++){
 		std::string flag(argv[i]);
 		if(flag=="--R0" && i+1<argc) R_init=atof(argv[++i]);
 		else if(flag=="--F0" && i+1<argc) F0=atof(argv[++i]);
 		else if(flag=="--Re" && i+1<argc) Re=atof(argv[++i]);
 		else if(flag=="--dump-every" && i+1<argc) dump_every=atoi(argv[++i]);
+		else if(flag=="--voronoi" && i+1<argc) voronoi=atof(argv[++i]);
 		else{ std::cerr << "ERROR: unknown flag " << flag << std::endl; return 1; }
 	}
 	if(L%TILE!=0 || H0<=0 || R_init<=0 || Re<=R_init || Re>=L/2){
@@ -85,6 +88,7 @@ int main(int argc, char **argv)
 
 	System sys(L,L,seed);
 	sys.set_bubble(R_init,Re);
+	if(voronoi>0) sys.set_voronoi(voronoi);
 	sys.set_flat_interface(); // the disk
 	sys.set_external_field(h_u);
 
@@ -109,7 +113,9 @@ int main(int argc, char **argv)
 	sprintf(filename,"vbaval_seed%lu.dat",seed);
 	std::ofstream aval(filename);
 	out << "# L=" << L << " H0=" << H0 << " h_u=" << h_u << " dA=" << dA << " seed=" << seed << " R0=" << R_init << " Re=" << Re
-		<< " AMPDIS=" << AMPDIS << " AX=" << AX << " AY=" << AY << std::endl;
+		<< " AMPDIS=" << AMPDIS << " AX=" << AX << " AY=" << AY;
+	if(voronoi>0) out << " voronoi=" << voronoi;
+	out << std::endl;
 	out << "# step R_W R F S sweeps converged ncomp" << std::endl;
 	aval << "# step S Sdown xc yc cxx cyy cxy span_x span_y r theta ell_theta dr" << std::endl;
 	out.precision(10); aval.precision(8);

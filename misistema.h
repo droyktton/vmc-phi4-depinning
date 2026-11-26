@@ -21,6 +21,12 @@
 // also be reflecting (set_reflecting_y): a deep trench of the old phase
 // that the conveyor brings down to row 0 then no longer couples to the
 // top row through the anti-periodic seam.
+//
+// Voronoi disorder (set_voronoi): r(x,y) is instead constant over the
+// Voronoi cells of a Poisson set of nodes of density 1/lambda^2 (lab
+// frame, periodic in x), uniform in [-Delta,Delta] per cell; see
+// voronoi_disorder. It is tabulated in a cache (rcache) that the
+// kernels read; without it (the default) nothing changes.
 #include <thrust/device_ptr.h>
 #include <thrust/device_malloc.h>
 #include <thrust/device_free.h>
@@ -175,6 +181,78 @@ float site_disorder(int x, long y, int Lx, unsigned long disorder_seed)
 	return AMPDIS*(2.0*u01_open_closed_32_53(r[0])-1.0);
 }
 
+// Voronoi disorder: the nodes are a Poisson point process of density
+// 1/lambda^2 in the lab plane, periodic in x with period Lx, and r is
+// uniform in [-AMPDIS,AMPDIS] per node; a site takes the r of its nearest
+// node. The process is generated on the fly by buckets of side B = Lx/nbx
+// (nbx = round(Lx/lambda) >= 1): bucket (bx, by) holds n ~ Poisson(B^2/
+// lambda^2) nodes, with the count, positions and values drawn from a
+// Philox stream keyed by the bucket and the disorder seed (salted, so it
+// is independent of site_disorder). The nearest node is found exactly:
+// buckets are visited in square rings of Chebyshev radius k around the
+// site's bucket, and the search stops once the best distance is <= k*B
+// + (distance from the site to its own bucket's edge), which bounds every
+// node not yet visited; empty buckets are no problem. With kfull > 0 the
+// rings 0..kfull are all visited (brute force, for tests). Returns r and,
+// in *id, an identifier of the node (bucket*64 + k).
+#define VORONOI_SALT 0x5EED1A11u
+#define VORONOI_KMAX 32     // largest number of nodes drawn per bucket
+#define VORONOI_RINGS 64    // safety cap on the ring search
+__device__ inline
+RNG::ctr_type voronoi_bits(long long bucket, uint32_t n, unsigned long disorder_seed)
+{
+	RNG rng;
+	RNG::ctr_type c={{}};
+	RNG::key_type k={{}};
+	unsigned long long b=(unsigned long long)bucket;
+	c[0]=n;
+	c[1]=uint32_t(disorder_seed)^VORONOI_SALT^(uint32_t(b>>32)*0x9E3779B9u);
+	k[0]=uint32_t(b);
+	return rng(c,k);
+}
+__device__ inline
+int voronoi_count(long long bucket, double mean, unsigned long disorder_seed)
+{
+	double u=u01_open_closed_32_53(voronoi_bits(bucket,0xFFFFFFFFu,disorder_seed)[0]);
+	double p=exp(-mean), F=p;
+	int n=0;
+	while(u>F && n<VORONOI_KMAX){ n++; p*=mean/n; F+=p; }
+	return n;
+}
+__device__ inline
+float voronoi_disorder(int x, long y, int Lx, int nbx, double lambda, unsigned long disorder_seed,
+	int kfull=0, unsigned long long *id=0)
+{
+	double B=double(Lx)/nbx, mean=B*B/(lambda*lambda);
+	double px=x, py=double(y);
+	long sbx=long(floor(px/B)), sby=long(floor(py/B));
+	double e=fmin(fmin(px-sbx*B,(sbx+1)*B-px),fmin(py-sby*B,(sby+1)*B-py));
+	double best=1e300; float rbest=0; unsigned long long idbest=0;
+	int kmax = kfull>0 ? kfull : VORONOI_RINGS;
+	for(int k=0;k<=kmax;k++){
+		for(long by=sby-k;by<=sby+k;by++)
+		for(long bx=sbx-k;bx<=sbx+k;bx++){
+			if(by!=sby-k && by!=sby+k && bx!=sbx-k && bx!=sbx+k) continue; // ring only
+			long bxw=((bx%nbx)+nbx)%nbx;
+			long long bucket=(long long)bxw+(long long)nbx*by;
+			int n=voronoi_count(bucket,mean,disorder_seed);
+			for(int j=0;j<n;j++){
+				RNG::ctr_type a=voronoi_bits(bucket,2*j,disorder_seed);
+				double nx=(bxw+u01_open_closed_32_53(a[0]))*B, ny=(by+u01_open_closed_32_53(a[1]))*B;
+				double dx=px-nx; dx-=Lx*rint(dx/Lx);
+				double dy=py-ny, d2=dx*dx+dy*dy;
+				if(d2<best){
+					best=d2; idbest=(unsigned long long)bucket*64+j;
+					rbest=AMPDIS*(2.0*u01_open_closed_32_53(voronoi_bits(bucket,2*j+1,disorder_seed)[0])-1.0);
+				}
+			}
+		}
+		if(kfull==0){ double lim=k*B+e; if(best<=lim*lim) break; }
+	}
+	if(id) *id=idbest;
+	return float(rbest);
+}
+
 // the external drive as the kernels see it: the field h(y) = h - grad*(y
 // - center) at box row y (grad=0: uniform h, bit-for-bit as before), or,
 // if radial, the cone h(x,y) = h - grad*(r - center) with r the distance
@@ -187,6 +265,11 @@ struct Drive
 	bool reflect_y; // y boundary: reflecting (zero gradient) instead of anti-periodic
 	bool radial;
 	float xc, yc;
+	const float *rcache; // tabulated disorder of the box (set_voronoi), or 0
+	__device__
+	float disorder(int x, int y, int Lx, unsigned long disorder_seed) const {
+		return rcache ? rcache[x+Lx*y] : site_disorder(x, y+row_offset, Lx, disorder_seed);
+	}
 	__host__ __device__
 	float field(int x, int y) const {
 		if(grad==0.0f) return h;
@@ -252,7 +335,7 @@ struct velocityop
 		if(y==Ly-1) phi_down = drive.reflect_y ? phi_center : (d_antiperiodic_y ? -phi_down : phi_down);
 
 		float laplacian = phi_up+phi_down+phi_right+phi_left-4.0*phi_center;
-		float r = site_disorder(x, y+drive.row_offset, Lx, disorder_seed);
+		float r = drive.disorder(x, y, Lx, disorder_seed);
 		float phi4_force = EPSILON0*(R0*(1.0+r)*phi_center - phi_center*phi_center*phi_center);
 
 		return CEL*laplacian + phi4_force + drive.field(x,y);
@@ -345,7 +428,7 @@ struct vmcop
 		if(y==Ly-1) phi_down = drive.reflect_y ? phi_center : (d_antiperiodic_y ? -phi_down : phi_down);
 
 		phi[center]=vmc_site_update(phi_center,phi_up+phi_down+phi_right+phi_left,
-			site_disorder(x, y+drive.row_offset, Lx, disorder_seed),drive.field(x,y));
+			drive.disorder(x, y, Lx, disorder_seed),drive.field(x,y));
 	}
 };
 
@@ -390,7 +473,7 @@ void vmc_tiles_kernel(float *phi, int Lx, int Ly, int tilt, Drive drive, int col
 	if(y==Ly-1) phi_down = drive.reflect_y ? phi_center : (d_antiperiodic_y ? -phi_down : phi_down);
 
 	float new_phi=vmc_site_update(phi_center,phi_up+phi_down+phi_right+phi_left,
-		site_disorder(x, y+drive.row_offset, Lx, disorder_seed),drive.field(x,y));
+		drive.disorder(x, y, Lx, disorder_seed),drive.field(x,y));
 	if(new_phi!=phi_center){
 		phi[center]=new_phi;
 		if(fabsf(new_phi-phi_center)>tile_eps) changed[tile]=1;
@@ -554,6 +637,23 @@ struct sign_changed
 	bool operator()(int i){ return (phi[i]>0)!=(saved[i]>0); }
 };
 
+// tabulates the Voronoi disorder of box row y (lab row y + row_offset)
+struct site_disorder_op
+{
+	int Lx; long row_offset; unsigned long seed;
+	site_disorder_op(int _Lx, long _ro, unsigned long _s):Lx(_Lx),row_offset(_ro),seed(_s){};
+	__device__
+	float operator()(int i){ return site_disorder(i%Lx, long(i/Lx)+row_offset, Lx, seed); }
+};
+
+struct voronoi_fill
+{
+	int Lx, nbx; long row_offset; double lambda; unsigned long seed;
+	voronoi_fill(int _Lx, int _nbx, long _ro, double _l, unsigned long _s):Lx(_Lx),nbx(_nbx),row_offset(_ro),lambda(_l),seed(_s){};
+	__device__
+	float operator()(int i){ return voronoi_disorder(i%Lx, long(i/Lx)+row_offset, Lx, nbx, lambda, seed); }
+};
+
 struct is_positive
 {
 	__host__ __device__
@@ -632,6 +732,10 @@ class System{
 		float tile_eps;
 		thrust::device_vector<unsigned char> d_active, d_changed;
 		thrust::device_vector<unsigned long long> d_work;
+		// Voronoi disorder (set_voronoi): mean node spacing (0: off), buckets
+		// across x, and the tabulated r of the box
+		double voronoi_lambda; int voronoi_nbx;
+		thrust::device_vector<float> d_rcache;
 		int wall_first_index;
 		int wall_last_index;
 
@@ -725,6 +829,7 @@ class System{
 			escape_row=int(0.95f*Ly);
 			escape_full=false;
 			bubble=false; bubble_R0=0; bubble_Re=0;
+			voronoi_lambda=0; voronoi_nbx=0;
 			disorder_seed=_disorder_seed;
 
 			reset_uniform();
@@ -798,6 +903,43 @@ class System{
 			log << "bubble_R0= " << bubble_R0 << std::endl << "bubble_Re= " << bubble_Re << std::endl;
 		}
 		bool get_bubble(){ return bubble; }
+
+		// Voronoi disorder of mean node spacing lambda (voronoi_disorder)
+		// instead of site_disorder; needs AX = AY = 1
+		void set_voronoi(double lambda)
+		{
+			if(AX!=1 || AY!=1){
+				std::cout << "ERROR: Voronoi disorder needs AX = AY = 1" << std::endl;
+				exit(1);
+			}
+			voronoi_lambda=lambda;
+			voronoi_nbx=std::max(1,int(lround(Lx/lambda)));
+			d_rcache.resize(L2);
+			fill_voronoi();
+			std::ofstream log("logfile.dat",std::ios::app);
+			log << "voronoi_lambda= " << voronoi_lambda << std::endl << "voronoi_bucket= " << double(Lx)/voronoi_nbx << std::endl;
+		}
+		void fill_voronoi()
+		{
+			thrust::transform(thrust::make_counting_iterator(0), thrust::make_counting_iterator(L2), d_rcache.begin(),
+				voronoi_fill(Lx,voronoi_nbx,row_offset,voronoi_lambda,disorder_seed));
+		}
+		double get_voronoi(){ return voronoi_lambda; }
+		int get_voronoi_nbx(){ return voronoi_nbx; }
+		// r(x,y) of the box as raw float32, Lx*Ly (Voronoi: the cache;
+		// otherwise site_disorder, tabulated on the fly)
+		void dump_disorder(const char *filename)
+		{
+			thrust::host_vector<float> h(L2);
+			if(voronoi_lambda>0) thrust::copy(d_rcache.begin(),d_rcache.end(),h.begin());
+			else{
+				thrust::device_vector<float> t(L2);
+				thrust::transform(thrust::make_counting_iterator(0), thrust::make_counting_iterator(L2), t.begin(),
+					site_disorder_op(Lx,row_offset,disorder_seed));
+				thrust::copy(t.begin(),t.end(),h.begin());
+			}
+			FILE *f=fopen(filename,"wb"); fwrite(h.data(),sizeof(float),L2,f); fclose(f);
+		}
 		float get_bubble_Re(){ return bubble_Re; }
 		// the domain has disappeared (no phi>0 left)
 		bool collapsed(){ return thrust::reduce(d_phi,d_phi+L2,float(-10.),thrust::maximum<float>())<0; }
@@ -846,7 +988,7 @@ class System{
 		}
 		long get_row_offset(){ return row_offset; }
 		// initial offset (before any shift): box row y holds lab row y+R
-		void set_row_offset(long R){ row_offset=R; neg_discarded=0; }
+		void set_row_offset(long R){ row_offset=R; neg_discarded=0; if(voronoi_lambda>0) fill_voronoi(); }
 		void set_reflecting_y(bool r){ reflect_y=r; }
 		// bubble geometry (main_vb.cu): the cone h(r) = external_field -
 		// H0*(r - R_W), r measured from the centre of the box
@@ -859,7 +1001,7 @@ class System{
 			field_grad=H0; field_center=R_W; radial_field=true;
 		}
 		Drive drive(){
-			Drive d={external_field,field_grad,field_center,row_offset,reflect_y,radial_field,0.5f*Lx,0.5f*Ly};
+			Drive d={external_field,field_grad,field_center,row_offset,reflect_y,radial_field,0.5f*Lx,0.5f*Ly,voronoi_lambda>0 ? thrust::raw_pointer_cast(d_rcache.data()) : 0};
 			return d;
 		}
 
@@ -883,6 +1025,7 @@ class System{
 			thrust::fill(d_phi+(L2-nn),d_phi+L2,-1.0f);
 			row_offset+=n;
 			field_center-=n;
+			if(voronoi_lambda>0) fill_voronoi();
 		}
 
 		// area of the phi>0 phase in the lab frame, counting the rows

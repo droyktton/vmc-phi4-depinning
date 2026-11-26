@@ -156,6 +156,10 @@ for the validation and performance comparison against the CUDA version.
   tilt: a curvature is the qKPZ coupling at depinning (Tang, Kardar,
   Dhar 1995). The analysis scripts (`wall_contour.py`) still assume
   `m = 0`.
+- `--voronoi l` (runtime; also in `main_vd.cu` and `main_vb.cu`): r(x,y)
+  constant over the Voronoi cells of a Poisson set of nodes of mean spacing
+  `l` (isotropic grains), instead of site by site; needs `AX = AY = 1`. With
+  `--dump-field` it also writes the disorder map. See `docs/voronoi.md`.
 - Block disorder (compile time, `make AX=4 AY=1 ...`): `r(x,y)` is
   constant over blocks of `AX x AY` sites, an anisotropic correlated
   disorder for `AX != AY`; `AX = AY = 1` is the uncorrelated default.

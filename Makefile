@@ -90,3 +90,7 @@ clean:
 	rm -f phi4vmc phi4vmc_D* phi4vmc_vd* phi4vmc_vb* phi4vmc_sycl*
 
 .PHONY: vd vb vdyn sycl clean
+
+# checks of the Voronoi disorder (tests/voronoi_test.cu)
+voronoi_test: tests/voronoi_test.cu misistema.h
+	nvcc $(NVCC) -O2 -I. -o voronoi_test tests/voronoi_test.cu $(FLAGS)

@@ -202,6 +202,10 @@ float find_depinning_field(float h_low, float h_high, float tol, System *sys, bo
 		sprintf(filename,"criticafield_h%f_seed%lu.bin",a,sys->disorder_seed);
 		std::ofstream critical_field_out(filename,std::ios::binary);
 		sys->print_field_binary(critical_field_out);
+		if(sys->get_voronoi()>0){
+			sprintf(filename,"criticardis_seed%lu.bin",sys->disorder_seed);
+			sys->dump_disorder(filename);
+		}
 	}
 
 	return a;
@@ -250,6 +254,7 @@ int main(int argc, char **argv)
 	float tolres=-1, tile_eps=-1, ly_k=-1;
 	int Ly=-1, path=-1, headroom=-1, y0=Y0_DEFAULT, tilt=0;
 	float bubble_R0=-1, bubble_Re=-1; bool warm=false;
+	double voronoi=0;
 	std::string relax_from;
 	bool no_warm=false, no_tiles=false;
 	for(int i=6;i<argc;i++){
@@ -271,6 +276,7 @@ int main(int argc, char **argv)
 		else if(flag=="--bubble" && i+1<argc) bubble_R0=atof(argv[++i]);
 		else if(flag=="--escape-radius" && i+1<argc) bubble_Re=atof(argv[++i]);
 		else if(flag=="--warm") warm=true;
+		else if(flag=="--voronoi" && i+1<argc) voronoi=atof(argv[++i]);
 		else bad_flag=true;
 	}
 	// --path and --headroom go together, and replace --ly/--ly-k
@@ -279,6 +285,7 @@ int main(int argc, char **argv)
 	// --bubble replaces the straight-wall geometry options
 	if(bubble_R0>0 && (path>0 || Ly>0 || ly_k>0 || tilt!=0)) bad_flag=true;
 	if(bubble_Re>0 && bubble_R0<=0) bad_flag=true;
+	if(voronoi<0 || (voronoi>0 && (AX!=1 || AY!=1))) bad_flag=true;
 	if(argc>=6 && !bad_flag){
 		L=atoi(argv[1]);
 		h_low=atof(argv[2]);
@@ -287,7 +294,7 @@ int main(int argc, char **argv)
 		disorder_seed=strtoul(argv[5],NULL,10);
 	}
 	else{
-		std::cout << "usage: " << argv[0] << " L h_low h_high tol seed [--with-magjumps] [--dump-field] [--verify-cold]" << std::endl;
+		std::cout << "usage: " << argv[0] << " L h_low h_high tol seed [--with-magjumps] [--dump-field] [--verify-cold] [--voronoi l]" << std::endl;
 		std::cout << "  L               lattice size Lx along the wall (must be even)" << std::endl;
 		std::cout << "  h_low           lower bracket for the depinning field (lowered if the interface depins there)" << std::endl;
 		std::cout << "  h_high          upper bracket for the depinning field (raised if the interface stays pinned there)" << std::endl;
@@ -311,6 +318,7 @@ int main(int argc, char **argv)
 		std::cout << "                  Ly = Y+P+|m|+H" << std::endl;
 		std::cout << "  --bubble R0     instead: periodic L x L box, initial disk of radius R0 (closed wall); escaped once" << std::endl;
 		std::cout << "                  some site beyond --escape-radius Re (default 0.4 L) flips; no warm starts (--warm: on)" << std::endl;
+		std::cout << "  --voronoi l     disorder constant over the Voronoi cells of Poisson nodes of mean spacing l (AX=AY=1)" << std::endl;
 		std::cout << "  --tolres x      convergence cutoff on max|dphi/dt| (default " << TOLRES << "; 0: legacy mean-velocity criterion)" << std::endl;
 		std::cout << "example: " << argv[0] << " 256 0.0 0.1 0.0001 1234" << std::endl;
 		return 1;
@@ -332,11 +340,13 @@ int main(int argc, char **argv)
 		if(!warm) no_warm=true;
 	}
 	if(tilt!=0) sys.set_tilt(tilt);
+	if(voronoi>0) sys.set_voronoi(voronoi);
 	std::cout << "Lx=" << L << " Ly=" << Ly << " start=" << sys.get_y_start() << " escape_row=" << sys.get_escape_row()
 		<< " criterion=" << (sys.get_escape_full() ? "whole row" : "any site");
 	if(tilt!=0) std::cout << " tilt=" << tilt << " (slope " << double(tilt)/L << ")";
 	if(bubble_R0>0) std::cout << " bubble R0=" << bubble_R0 << " Re=" << bubble_Re << (no_warm ? " (no warm starts)" : "");
 	if(AX!=1 || AY!=1) std::cout << " disorder blocks " << AX << "x" << AY;
+	if(voronoi>0) std::cout << " voronoi lambda=" << voronoi << " (bucket " << double(L)/sys.get_voronoi_nbx() << ")";
 	std::cout << std::endl;
 	if(tolres>=0) sys.set_tolres(tolres);
 	if(no_tiles) sys.set_use_tiles(false);

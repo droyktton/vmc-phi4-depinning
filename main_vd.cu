@@ -54,7 +54,7 @@
 int main(int argc, char **argv)
 {
 	if(argc<8){
-		std::cout << "usage: " << argv[0] << " L Ly H0 h_u dW nsteps seed [--F0 f] [--recenter d] [--dump-every k] [--reflect-y]" << std::endl;
+		std::cout << "usage: " << argv[0] << " L Ly H0 h_u dW nsteps seed [--F0 f] [--recenter d] [--dump-every k] [--reflect-y] [--components] [--voronoi l]" << std::endl;
 		std::cout << "  L          lattice size Lx along the wall (multiple of 32)" << std::endl;
 		std::cout << "  Ly         box height along the motion (multiple of 32)" << std::endl;
 		std::cout << "  H0         field gradient (spring 2*H0, mass length sqrt(0.47/H0))" << std::endl;
@@ -67,6 +67,7 @@ int main(int argc, char **argv)
 		std::cout << "  --dump-every k save the field every k steps" << std::endl;
 		std::cout << "  --reflect-y    reflecting y boundary instead of anti-periodic (deep trenches left behind)" << std::endl;
 		std::cout << "  --row-offset R the box starts at lab row R (default 0): the wall starts at lab row R+Ly/2" << std::endl;
+		std::cout << "  --voronoi l    disorder constant over Voronoi cells of Poisson nodes, mean spacing l" << std::endl;
 		std::cout << "  --components   also write each step's connected clusters of flipped sites (vdaval_seed<s>.dat)" << std::endl;
 		return 1;
 	}
@@ -79,6 +80,7 @@ int main(int argc, char **argv)
 	int recenter=64, dump_every=0;
 	long row_offset0=0;
 	bool reflect_y=false, components=false;
+	double voronoi=0;
 	for(int i=8;i<argc;i++){
 		std::string flag(argv[i]);
 		if(flag=="--F0" && i+1<argc) F0=atof(argv[++i]);
@@ -87,6 +89,7 @@ int main(int argc, char **argv)
 		else if(flag=="--row-offset" && i+1<argc) row_offset0=atol(argv[++i]);
 		else if(flag=="--reflect-y") reflect_y=true;
 		else if(flag=="--components") components=true;
+		else if(flag=="--voronoi" && i+1<argc) voronoi=atof(argv[++i]);
 		else{ std::cerr << "ERROR: unknown flag " << flag << std::endl; return 1; }
 	}
 	if(L%TILE!=0 || Ly%TILE!=0 || H0<=0 || recenter<TILE || 2*recenter+2*WALL_MARGIN>=Ly){
@@ -103,6 +106,7 @@ int main(int argc, char **argv)
 	sys.set_flat_interface();
 	sys.set_row_offset(row_offset0);
 	sys.set_reflecting_y(reflect_y);
+	if(voronoi>0) sys.set_voronoi(voronoi);
 
 	double area_to_u=1.0/L;
 	long long area=sys.positive_area_lab();
@@ -117,7 +121,9 @@ int main(int argc, char **argv)
 	sprintf(filename,"vd_seed%lu.dat",seed);
 	std::ofstream out(filename);
 	out << "# Lx=" << L << " Ly=" << Ly << " H0=" << H0 << " h_u=" << h_u << " dW=" << dW << " seed=" << seed
-		<< " AMPDIS=" << AMPDIS << " AX=" << AX << " AY=" << AY << std::endl;
+		<< " AMPDIS=" << AMPDIS << " AX=" << AX << " AY=" << AY;
+	if(voronoi>0) out << " voronoi=" << voronoi;
+	out << std::endl;
 	out << "# step W u F S sweeps converged ell height Sdown n_mv depth" << std::endl;
 	out.precision(10);
 	std::ofstream aval;
@@ -153,6 +159,10 @@ int main(int argc, char **argv)
 			sprintf(filename,"vdfield_step%ld_seed%lu.bin",step,seed);
 			std::ofstream fout(filename,std::ios::binary);
 			sys.print_field_binary(fout);
+			if(voronoi>0){
+				sprintf(filename,"vddis_step%ld_seed%lu.bin",step,seed);
+				sys.dump_disorder(filename);
+			}
 		}
 
 		double above=u-sys.get_row_offset()-Ly/2;
